@@ -1,0 +1,7 @@
+# Tested versions of AutoGen (the 0.7 API: GraphFlow, SocietyOfMindAgent, Swarm, ...).
+autogen-agentchat==0.7.5
+autogen-ext[openai]==0.7.5
+fastapi>=0.115
+uvicorn[standard]>=0.30
+ddgs>=9.0
+requests>=2.31
