@@ -56,6 +56,7 @@ import socket
 from contextlib import asynccontextmanager
 from urllib.parse import urlparse, urljoin
 
+import httpx
 import requests
 from ddgs import DDGS
 from fastapi import FastAPI, HTTPException
@@ -98,7 +99,7 @@ def _model_name(name: str) -> str:
 # NOTE: "gemini-3.1-flash-lite-preview" (used in the Colab notebook) was shut
 # down by Google on 25 May 2026. The stable "gemini-3.1-flash-lite" replaces it.
 PRIMARY_MODEL = _model_name(os.getenv("GEMINI_MODEL", "gemini-3.1-flash-lite"))
-BACKUP_MODEL = _model_name(os.getenv("GEMINI_BACKUP_MODEL", "gemini-2.5-flash-lite"))
+BACKUP_MODEL = _model_name(os.getenv("GEMINI_BACKUP_MODEL", "gemini-3.5-flash-lite"))   # 3.1 retires on 7 May 2027
 BASE_URL = os.getenv("GEMINI_BASE_URL", "https://generativelanguage.googleapis.com/v1beta/openai")
 
 MAX_CONCURRENT_RUNS = int(os.getenv("MAX_CONCURRENT_RUNS", "2"))
@@ -135,6 +136,87 @@ def require_key() -> str:
     return _GEMINI_KEY
 
 
+# ----------------------------------------------------------------------------
+# Gemini 3 "thought signatures"
+#
+# When a Gemini 3 model answers with a tool call, it attaches an opaque signature
+# (tool_calls[].extra_content.google.thought_signature, on the first call of each step).
+# The NEXT request must send it back unchanged, otherwise Gemini answers HTTP 400
+# "Function call is missing a thought_signature". AutoGen's OpenAI client rebuilds
+# tool calls from id/name/arguments only, so the signature is lost. This small HTTP layer
+# remembers each signature and puts it back. If one is not available (for example after a
+# server restart) it uses Google's documented placeholder, "skip_thought_signature_validator".
+# Only Gemini 3 and newer models are touched.
+# ----------------------------------------------------------------------------
+_SIGNATURES: dict[str, dict] = {}                     # tool-call id -> extra_content from Gemini
+_PLACEHOLDER = {"google": {"thought_signature": "skip_thought_signature_validator"}}
+
+
+def _needs_signatures(model) -> bool:
+    name = str(model or "")
+    m = re.match(r"(?:models/)?gemini-(\d+)", name)
+    return bool((m and int(m.group(1)) >= 3) or "latest" in name)
+
+
+class GeminiSignatureTransport(httpx.AsyncBaseTransport):
+    def __init__(self, inner: httpx.AsyncBaseTransport | None = None) -> None:
+        self._inner = inner or httpx.AsyncHTTPTransport()
+
+    def _add_signatures(self, request: httpx.Request) -> httpx.Request:
+        try:
+            body = json.loads(request.content)
+            if not _needs_signatures(body.get("model")):
+                return request
+            changed = False
+            for message in body.get("messages", []):
+                calls = message.get("tool_calls") if message.get("role") == "assistant" else None
+                for i, call in enumerate(calls or []):
+                    if "extra_content" in call:
+                        continue
+                    saved = _SIGNATURES.get(call.get("id"))
+                    if saved:
+                        call["extra_content"], changed = saved, True
+                    elif i == 0:                                  # only the first call of a step needs one
+                        call["extra_content"], changed = _PLACEHOLDER, True
+            if changed:
+                data = json.dumps(body).encode("utf-8")
+                headers = {k: v for k, v in request.headers.items() if k.lower() != "content-length"}
+                headers["content-length"] = str(len(data))
+                return httpx.Request(request.method, request.url, headers=headers, content=data, extensions=request.extensions)
+        except Exception:                                          # never let this helper break a request
+            log.exception("Could not add thought signatures")
+        return request
+
+    @staticmethod
+    def _remember_signatures(raw: bytes) -> None:
+        try:
+            for choice in json.loads(raw).get("choices", []):
+                for call in (choice.get("message") or {}).get("tool_calls") or []:
+                    if call.get("id") and call.get("extra_content"):
+                        _SIGNATURES[call["id"]] = call["extra_content"]
+            while len(_SIGNATURES) > 5000:
+                _SIGNATURES.pop(next(iter(_SIGNATURES)))
+        except Exception:
+            pass
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        is_chat = request.method == "POST" and request.url.path.endswith("/chat/completions")
+        if is_chat:
+            request = self._add_signatures(request)
+            request.headers["accept-encoding"] = "identity"         # plain JSON, so the reply can be read
+        response = await self._inner.handle_async_request(request)
+        if is_chat and response.status_code == 200:
+            raw = b"".join([chunk async for chunk in response.stream])
+            await response.stream.aclose()
+            self._remember_signatures(raw)
+            headers = [(k, v) for k, v in response.headers.raw if k.lower() not in (b"content-length", b"transfer-encoding")]
+            return httpx.Response(response.status_code, headers=headers, content=raw, extensions=response.extensions)
+        return response
+
+    async def aclose(self) -> None:
+        await self._inner.aclose()
+
+
 def make_client(model: str | None = None) -> OpenAIChatCompletionClient:
     """Gemini through its OpenAI-compatible endpoint, exactly as in the Colab notebook."""
     return OpenAIChatCompletionClient(
@@ -142,7 +224,7 @@ def make_client(model: str | None = None) -> OpenAIChatCompletionClient:
         api_key=require_key(),
         base_url=BASE_URL,
         max_retries=4,          # waits and retries by itself on 429 / 503
-        timeout=90,
+        http_client=httpx.AsyncClient(transport=GeminiSignatureTransport(), timeout=httpx.Timeout(90.0, connect=15.0)),
         model_info={
             "vision": True,
             "function_calling": True,
@@ -187,10 +269,15 @@ def friendly_error(exc: Exception) -> tuple[int, str]:
                      "available to your key (for example gemini-3.1-flash-lite).")
     if "503" in low or "unavailable" in low or "overloaded" in low:
         return 503, "The Gemini service is busy right now. Please try again in a moment."
+    if "thought_signature" in low or "thought signature" in low:
+        return 503, ("Gemini rejected the saved tool-call history (missing thought signature). Please make sure the "
+                     "latest version of app.py is deployed.")
     if "error code: 400" in low and len(low) < 60:
         return 503, ("Gemini rejected the request (HTTP 400). The most common cause is an invalid or missing "
                      "GEMINI_API_KEY; check it in the server settings.")
-    return 500, f"The agents could not finish this run. Details: {str(exc)[:400]}"
+    detail = str(exc).strip()
+    detail = detail[-500:] if "Traceback" in detail else detail[:400]      # the real reason is at the END of a traceback
+    return 500, f"The agents could not finish this run. Details: {detail}"
 
 
 def _can_try_backup(exc: Exception) -> bool:

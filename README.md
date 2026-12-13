@@ -100,7 +100,7 @@ Open http://127.0.0.1:8000. Get a free key at https://aistudio.google.com/apikey
 5. Deploy. The backend URL (for example `https://autogen-xxxx.onrender.com`) is what you submit.
 
 Optional variables: `GEMINI_MODEL` (default `gemini-3.1-flash-lite`), `GEMINI_BACKUP_MODEL`
-(default `gemini-2.5-flash-lite`, used automatically if the main model is not found or overloaded),
+(default `gemini-3.5-flash-lite`, used automatically if the main model is not found or overloaded),
 `MAX_CONCURRENT_RUNS` (default 2), `TOKEN_BUDGET` (default 90000), `RUN_TIMEOUT_SECONDS` (default 480).
 
 ## Test in Postman
@@ -117,5 +117,8 @@ Method **POST**, URL `https://YOUR-AUTOGEN-SERVICE.onrender.com/autogen/agent5`,
   because several agents work one after another (projects 8, 9 and 10 make the most model calls).
 - Gemini's free tier has per-minute limits. If you see a rate-limit message, wait a minute and try again.
 - Files the agents create are written to a temporary folder on the server and are lost on restart. The dashboard has Copy and Download buttons.
+- Gemini 3 models return an opaque "thought signature" with every tool call and refuse the next request if it is not sent back.
+  AutoGen's OpenAI client drops it, so `app.py` has a small HTTP layer (`GeminiSignatureTransport`) that sends it back. Without it every
+  project that uses tools fails with `HTTP 400 ... missing a thought_signature`.
 - Agents with memory (`ListMemory`) get their notes as a normal message instead of a second system message, because Gemini's
   OpenAI-compatible endpoint only honours one system message.
