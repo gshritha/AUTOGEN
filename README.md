@@ -3,7 +3,7 @@
 Ten AutoGen projects in **one FastAPI backend**, with a demo dashboard.
 Open the deployed link in a browser, pick a project, give it an input and watch the agents work.
 
-**Live demo:** `https://YOUR-AUTOGEN-SERVICE.onrender.com` (replace after deploying)
+**Live demo:** `https://autogen-ndvg.onrender.com` (replace after deploying)
 
 | Route | Project | AutoGen concepts |
 |---|---|---|
