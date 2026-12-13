@@ -120,5 +120,11 @@ Method **POST**, URL `https://YOUR-AUTOGEN-SERVICE.onrender.com/autogen/agent5`,
 - Gemini 3 models return an opaque "thought signature" with every tool call and refuse the next request if it is not sent back.
   AutoGen's OpenAI client drops it, so `app.py` has a small HTTP layer (`GeminiSignatureTransport`) that sends it back. Without it every
   project that uses tools fails with `HTTP 400 ... missing a thought_signature`.
+- `reflect_on_tool_use` makes AutoGen send one extra model call, without tool declarations, to turn tool results into an answer.
+  Gemini 3 sometimes answers that call with another tool call, which makes AutoGen stop with "Reflect on tool use produced no valid
+  text response". `app.py` therefore uses a small `AssistantAgent` subclass: it declares the tools again with `tool_choice="none"`,
+  then asks once more with an explicit "write your final answer" reminder, and as a last resort returns the raw tool results.
+  Agents with tools also get up to 3 tool rounds, so the model normally answers by itself before that step.
+- Web search tries several engines. If all of them are blocked, the tool tells the model to stop searching and answer from its own knowledge.
 - Agents with memory (`ListMemory`) get their notes as a normal message instead of a second system message, because Gemini's
   OpenAI-compatible endpoint only honours one system message.

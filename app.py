@@ -64,24 +64,25 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
 
+from autogen_agentchat.agents import AssistantAgent as _AutoGenAssistantAgent
 from autogen_agentchat.agents import (
-    AssistantAgent, CodeExecutorAgent, MessageFilterAgent, MessageFilterConfig,
+    CodeExecutorAgent, MessageFilterAgent, MessageFilterConfig,
     PerSourceFilter, SocietyOfMindAgent, UserProxyAgent,
 )
 from autogen_agentchat.agents._code_executor_agent import ApprovalRequest, ApprovalResponse
-from autogen_agentchat.base import TaskResult
+from autogen_agentchat.base import Response, TaskResult
 from autogen_agentchat.conditions import (
     HandoffTermination, MaxMessageTermination, SourceMatchTermination,
     TextMentionTermination, TimeoutTermination, TokenUsageTermination,
 )
-from autogen_agentchat.messages import BaseChatMessage, HandoffMessage
+from autogen_agentchat.messages import BaseChatMessage, HandoffMessage, TextMessage, ThoughtEvent
 from autogen_agentchat.teams import (
     DiGraphBuilder, GraphFlow, RoundRobinGroupChat, SelectorGroupChat, Swarm,
 )
 from autogen_core import CancellationToken
 from autogen_core.code_executor import CodeBlock
 from autogen_core.memory import ListMemory, MemoryContent, MemoryMimeType, MemoryQueryResult, UpdateContextResult
-from autogen_core.models import ModelFamily, UserMessage
+from autogen_core.models import AssistantMessage, FunctionExecutionResultMessage, ModelFamily, UserMessage
 from autogen_ext.code_executors.local import LocalCommandLineCodeExecutor
 from autogen_ext.models.openai import OpenAIChatCompletionClient
 
@@ -385,16 +386,101 @@ def clip(text: str, limit: int) -> str:
 
 
 # ----------------------------------------------------------------------------
+# AssistantAgent that also works with Gemini when it "reflects" on tool results
+#
+# With reflect_on_tool_use=True, AutoGen makes one extra model call after the tools ran, to turn the results
+# into a normal answer. It sends that call WITHOUT any tool declarations, and Gemini 3 answers it with yet another
+# tool call, so AutoGen stops with "Reflect on tool use produced no valid text response". This subclass keeps the
+# same behaviour but makes that step reliable:
+#   1. the tools are declared again with tool_choice="none" (the model may see them but not call them),
+#   2. if there is still no text, it asks once more with an explicit "write your final answer" instruction,
+#   3. as a last resort it returns the raw tool results instead of crashing.
+# Agents with tools also get up to 3 tool rounds, so the model normally answers on its own before this step.
+# ----------------------------------------------------------------------------
+_FINAL_ANSWER_NUDGE = ("Using the tool results above, write your final answer to the request now, as plain text. "
+                       "Do not call any tool.")
+
+
+class AssistantAgent(_AutoGenAssistantAgent):
+    def __init__(self, *args, **kwargs):
+        if kwargs.get("tools"):
+            kwargs.setdefault("max_tool_iterations", 3)
+        super().__init__(*args, **kwargs)
+
+    @classmethod
+    async def _reflect_on_tool_use_flow(cls, system_messages, model_client, model_client_stream, model_context, workbench,
+                                        handoff_tools, agent_name, inner_messages, output_content_type, cancellation_token):
+        if model_client_stream or output_content_type:                       # not used in this app: keep AutoGen's own flow
+            async for item in super()._reflect_on_tool_use_flow(
+                    system_messages=system_messages, model_client=model_client, model_client_stream=model_client_stream,
+                    model_context=model_context, workbench=workbench, handoff_tools=handoff_tools, agent_name=agent_name,
+                    inner_messages=inner_messages, output_content_type=output_content_type, cancellation_token=cancellation_token):
+                yield item
+            return
+
+        history = cls._get_compatible_context(model_client=model_client,
+                                              messages=system_messages + await model_context.get_messages())
+        tools = []
+        for wb in workbench:
+            tools.extend(await wb.list_tools())
+        tools.extend(handoff_tools)
+
+        def has_text(r) -> bool:
+            return r is not None and isinstance(r.content, str) and bool(r.content.strip())
+
+        result, last_error = None, None
+        for attempt, messages, declare in ((1, history, True),
+                                           (2, history + [UserMessage(content=_FINAL_ANSWER_NUDGE, source="user")], False)):
+            try:
+                result = await model_client.create(messages, tools=tools if declare else [], tool_choice="none",
+                                                   cancellation_token=cancellation_token)
+                last_error = None
+            except Exception as e:
+                last_error = e
+                log.warning("Reflection attempt %s failed: %s", attempt, str(e)[:160])
+                continue
+            if has_text(result):
+                break
+        if not has_text(result):
+            if last_error is not None:
+                raise last_error
+            raw = []
+            for m in reversed(history):                                      # the tool results of the last step
+                if isinstance(m, FunctionExecutionResultMessage):
+                    raw = [str(r.content) for r in m.content] + raw
+                elif raw:
+                    break
+            text = ("The model did not write a final answer. These are the raw tool results:\n\n" + "\n\n".join(raw)) if raw \
+                else "The model did not produce a final answer."
+            log.warning("Reflection produced no text; returning raw tool results")
+            result = type("Fallback", (), {"content": text, "usage": None, "thought": None})()
+
+        if getattr(result, "thought", None):
+            event = ThoughtEvent(content=result.thought, source=agent_name)
+            yield event
+            inner_messages.append(event)
+        await model_context.add_message(AssistantMessage(content=result.content, source=agent_name,
+                                                         thought=getattr(result, "thought", None)))
+        yield Response(chat_message=TextMessage(content=result.content, source=agent_name, models_usage=result.usage),
+                       inner_messages=inner_messages)
+
+
+# ----------------------------------------------------------------------------
 # Tools the agents can call (plain Python functions, as in the notebook)
 # ----------------------------------------------------------------------------
 def web_search(query: str) -> str:
-    """Search the web with DuckDuckGo. Returns up to 5 results with title, link and a short summary."""
-    try:
-        results = DDGS().text(query, max_results=5)
-        out = [f"Title: {r['title']}\nLink: {r['href']}\nSummary: {r['body']}" for r in results]
-        return "\n\n".join(out) if out else "No results found."
-    except Exception as e:
-        return f"Search failed: {e}"
+    """Search the web. Returns up to 5 results with title, link and a short summary."""
+    last_error = ""
+    for backend in ("auto", "brave", "wikipedia"):                       # try other engines if one is blocked
+        try:
+            results = DDGS(timeout=8).text(query, max_results=5, backend=backend)
+            if results:
+                return "\n\n".join(f"Title: {r['title']}\nLink: {r['href']}\nSummary: {r['body']}" for r in results)
+            last_error = "no results"
+        except Exception as e:
+            last_error = str(e)[:120]
+    return ("SEARCH_UNAVAILABLE: live web search is not working right now (" + last_error + "). Do NOT call web_search again. "
+            "Answer from your own knowledge, and clearly say that the information could not be checked against live sources.")
 
 
 _MATH_FUNCS = {"sqrt": lambda x: x ** 0.5, "round": round, "abs": abs, "min": min, "max": max}
